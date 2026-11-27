@@ -23,8 +23,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/core"
-	cmnsecret "github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/secret"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/core"
+	cmnsecret "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/secret"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	appsv1 "k8s.io/api/apps/v1"
@@ -32,9 +32,9 @@ import (
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/clustervalidator"
-	nvidiaiov1 "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvcf/v1"
-	nvcaoptypes "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/operator/types"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/clustervalidator"
+	nvidiaiov1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvcf/v1"
+	nvcaoptypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/types"
 )
 
 const (
@@ -151,7 +151,9 @@ func hasAgentWorkerConfigOptionsChanged(ctx context.Context, newNVCAConfig nvidi
 		log := core.GetLogger(ctx)
 		if newNVCAConfig.CacheMountOptionsEnabled != srcConfig.CacheMountOptionsEnabled ||
 			newNVCAConfig.CacheMountOptions != srcConfig.CacheMountOptions ||
-			newNVCAConfig.WorkerDegradationPeriod != srcConfig.WorkerDegradationPeriod {
+			newNVCAConfig.WorkerDegradationPeriod != srcConfig.WorkerDegradationPeriod ||
+			newNVCAConfig.WorkerContainerRestartCountToFailInstance != srcConfig.WorkerContainerRestartCountToFailInstance ||
+			newNVCAConfig.WorkerContainerRestartScoreDecayPeriod != srcConfig.WorkerContainerRestartScoreDecayPeriod {
 			log.Infof("Agent worker config changed from %+v to %+v", nbStatus.AgentConfig.NVCFWorkerConfig, newNVCAConfig) //nolint:staticcheck
 			return true
 		}

@@ -27,16 +27,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/core"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/core"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	cli "github.com/urfave/cli/v2"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/clustervalidator"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/operator/mirror"
-	nvcaoptypes "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/operator/types"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/clustervalidator"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/mirror"
+	nvcaoptypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/types"
 )
 
 func TestNewOperatorCommand(t *testing.T) {
@@ -362,6 +362,8 @@ func TestOperatorCommand_NVCAFlags(t *testing.T) {
 	assert.True(t, flagNames["nvca-cache-mount-options-enabled"], "nvca-cache-mount-options-enabled flag should exist")
 	assert.True(t, flagNames["nvca-cache-mount-options"], "nvca-cache-mount-options flag should exist")
 	assert.True(t, flagNames["nvca-worker-degradation-period"], "nvca-worker-degradation-period flag should exist")
+	assert.True(t, flagNames["nvca-worker-container-restart-count-to-fail-instance"], "nvca-worker-container-restart-count-to-fail-instance flag should exist")
+	assert.True(t, flagNames["nvca-worker-container-restart-score-decay-period"], "nvca-worker-container-restart-score-decay-period flag should exist")
 	assert.True(t, flagNames["additional-image-pull-secrets-b64"], "additional-image-pull-secrets-b64 flag should exist")
 	assert.True(t, flagNames["agent-override-env-vars-json-b64"], "agent-override-env-vars-json-b64 flag should exist")
 

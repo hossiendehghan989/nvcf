@@ -28,8 +28,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/auth"
-	nvcaconfig "github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/types/nvca/config"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/auth"
+	nvcaconfig "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/types/nvca/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
@@ -49,10 +49,11 @@ import (
 	fakek8sclient "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/clustervalidator"
-	nvidiaiov1 "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvcf/v1"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
-	nvcaoptypes "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/operator/types"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/clustervalidator"
+	nvidiaiov1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvcf/v1"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
+	nvcaoperatorerrors "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/internal/errors"
+	nvcaoptypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/types"
 )
 
 //go:embed testdata/*
@@ -1014,9 +1015,11 @@ func TestSetupNVCADeployment_SelfHosted(t *testing.T) {
 		ngcServiceKeyFetcher: &mockTokenFetcher{token: "randomkey"},
 		envType:              nvidiaiov1.EnvTypeStage,
 		nvcfWorkerConfig: nvidiaiov1.NVCFWorkerConfig{
-			CacheMountOptionsEnabled: true,
-			CacheMountOptions:        "ro",
-			WorkerDegradationPeriod:  5 * time.Hour,
+			CacheMountOptionsEnabled:                  true,
+			CacheMountOptions:                         "ro",
+			WorkerDegradationPeriod:                   5 * time.Hour,
+			WorkerContainerRestartCountToFailInstance: 5,
+			WorkerContainerRestartScoreDecayPeriod:    45 * time.Minute,
 		},
 		workloadTolerations: []corev1.Toleration{{
 			Key:      "nvidia.com/test-workload",
@@ -1132,7 +1135,9 @@ func TestSetupNVCADeployment_SelfHosted(t *testing.T) {
 		},
 		Workload: nvcaconfig.WorkloadConfig{
 			WorkloadTimeConfig: nvcaconfig.WorkloadTimeConfig{
-				WorkerDegradationTimeout: 5 * time.Hour,
+				WorkerDegradationTimeout:                  5 * time.Hour,
+				WorkerContainerRestartCountToFailInstance: 5,
+				WorkerContainerRestartScoreDecayPeriod:    45 * time.Minute,
 			},
 			Tolerations: []corev1.Toleration{{
 				Key:      "nvidia.com/test-workload",
@@ -2842,17 +2847,22 @@ func TestBackendK8sCacheBuilder_WithNVCAConfig(t *testing.T) {
 	builder := NewBackendK8sCacheBuilder()
 
 	config := nvidiaiov1.NVCFWorkerConfig{
-		CacheMountOptionsEnabled: true,
-		CacheMountOptions:        "ro,noatime,nouuid",
-		WorkerDegradationPeriod:  2 * time.Hour,
+		CacheMountOptionsEnabled:                  true,
+		CacheMountOptions:                         "ro,noatime,nouuid",
+		WorkerDegradationPeriod:                   2 * time.Hour,
+		WorkerContainerRestartCountToFailInstance: 5,
+		WorkerContainerRestartScoreDecayPeriod:    45 * time.Minute,
 	}
 
-	newBuilder := builder.WithNVCFWorkerConfig(config.CacheMountOptionsEnabled, config.CacheMountOptions, config.WorkerDegradationPeriod)
+	newBuilder := builder.WithNVCFWorkerConfig(config.CacheMountOptionsEnabled, config.CacheMountOptions, config.WorkerDegradationPeriod,
+		config.WorkerContainerRestartCountToFailInstance, config.WorkerContainerRestartScoreDecayPeriod)
 
 	// Verify the builder was updated correctly
 	assert.Equal(t, config.CacheMountOptionsEnabled, newBuilder.nvcfWorkerConfig.CacheMountOptionsEnabled)
 	assert.Equal(t, config.CacheMountOptions, newBuilder.nvcfWorkerConfig.CacheMountOptions)
 	assert.Equal(t, config.WorkerDegradationPeriod, newBuilder.nvcfWorkerConfig.WorkerDegradationPeriod)
+	assert.Equal(t, config.WorkerContainerRestartCountToFailInstance, newBuilder.nvcfWorkerConfig.WorkerContainerRestartCountToFailInstance)
+	assert.Equal(t, config.WorkerContainerRestartScoreDecayPeriod, newBuilder.nvcfWorkerConfig.WorkerContainerRestartScoreDecayPeriod)
 
 	// Verify original builder was updated
 	assert.Equal(t, newBuilder.nvcfWorkerConfig, builder.nvcfWorkerConfig)
@@ -3289,6 +3299,74 @@ func TestNewAgentConfig_CRTolerationsTakePrecedence(t *testing.T) {
 	cfg, err := bc.newAgentConfig(ctx, nb)
 	require.NoError(t, err)
 	assert.Equal(t, crTolerations, cfg.Agent.Tolerations)
+}
+
+func TestMergeAgentConfigs_WorkerContainerRestartScoreDecayPeriod(t *testing.T) {
+	tests := []struct {
+		name          string
+		clusterSource nvcaoptypes.ClusterSource
+		specValue     time.Duration
+		helmValue     time.Duration
+		want          time.Duration
+	}{
+		{name: "ngc-managed falls back to the helm value", clusterSource: nvcaoptypes.ClusterSourceNGCManaged, helmValue: time.Hour, want: time.Hour},
+		{name: "ngc-managed explicit value wins", clusterSource: nvcaoptypes.ClusterSourceNGCManaged, specValue: 45 * time.Minute, helmValue: time.Hour, want: 45 * time.Minute},
+		{name: "ngc-managed with neither set stays unset", clusterSource: nvcaoptypes.ClusterSourceNGCManaged, want: 0},
+		{name: "helm-managed uses the helm value", clusterSource: nvcaoptypes.ClusterSourceHelmManaged, specValue: 45 * time.Minute, helmValue: time.Hour, want: time.Hour},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bc := &BackendK8sCache{
+				nvcfWorkerConfig: nvidiaiov1.NVCFWorkerConfig{WorkerContainerRestartScoreDecayPeriod: tt.helmValue},
+			}
+			nb := &nvidiaiov1.NVCFBackend{
+				Spec: nvidiaiov1.NVCFBackendSpec{
+					NVCFBackendSpecT: nvidiaiov1.NVCFBackendSpecT{
+						ClusterSource: tt.clusterSource,
+						AgentConfig: nvidiaiov1.AgentConfig{
+							NVCFWorkerConfig: nvidiaiov1.NVCFWorkerConfig{WorkerContainerRestartScoreDecayPeriod: tt.specValue},
+						},
+					},
+				},
+			}
+			got := bc.mergeAgentConfigs(nb).NVCFWorkerConfig.WorkerContainerRestartScoreDecayPeriod
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestMergeAgentConfigs_WorkerContainerRestartThreshold(t *testing.T) {
+	tests := []struct {
+		name          string
+		clusterSource nvcaoptypes.ClusterSource
+		specValue     int32
+		helmValue     int32
+		want          int32
+	}{
+		{name: "ngc-managed falls back to the helm value", clusterSource: nvcaoptypes.ClusterSourceNGCManaged, helmValue: 8, want: 8},
+		{name: "ngc-managed explicit value wins", clusterSource: nvcaoptypes.ClusterSourceNGCManaged, specValue: 5, helmValue: 8, want: 5},
+		{name: "ngc-managed with neither set stays unset", clusterSource: nvcaoptypes.ClusterSourceNGCManaged, want: 0},
+		{name: "helm-managed uses the helm value", clusterSource: nvcaoptypes.ClusterSourceHelmManaged, specValue: 5, helmValue: 8, want: 8},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bc := &BackendK8sCache{
+				nvcfWorkerConfig: nvidiaiov1.NVCFWorkerConfig{WorkerContainerRestartCountToFailInstance: tt.helmValue},
+			}
+			nb := &nvidiaiov1.NVCFBackend{
+				Spec: nvidiaiov1.NVCFBackendSpec{
+					NVCFBackendSpecT: nvidiaiov1.NVCFBackendSpecT{
+						ClusterSource: tt.clusterSource,
+						AgentConfig: nvidiaiov1.AgentConfig{
+							NVCFWorkerConfig: nvidiaiov1.NVCFWorkerConfig{WorkerContainerRestartCountToFailInstance: tt.specValue},
+						},
+					},
+				},
+			}
+			got := bc.mergeAgentConfigs(nb).NVCFWorkerConfig.WorkerContainerRestartCountToFailInstance
+			assert.Equal(t, tt.want, got)
+		})
+	}
 }
 
 func TestSetupNVCADeployment_AppliesAgentTolerations(t *testing.T) {
@@ -5758,6 +5836,77 @@ func TestNewAgentConfigConfigMapRequestsNamespaceOverride(t *testing.T) {
 	cfg, err := nvcaconfig.DecodeConfig([]byte(cm.Data[agentConfigFile]))
 	require.NoError(t, err)
 	assert.Equal(t, "team-x", cfg.Agent.RequestsNamespace)
+}
+
+// TestNewAgentConfigConfigMapRejectsBadHeartbeatInterval is a regression test
+// for rejected worker.timeouts intervals: a negative value, or one that
+// overflows time.Duration and passes the Helm schema pattern, used to reach
+// getAgentConfigToMerge as a FatalError, which crash-looped the operator.
+// The rejected value was never applied, so this is also not
+// invalidAgentConfigError: AgentStatus is left alone, same as any other error
+// SyncNVCFBackendHealth does not specifically recognize.
+func TestNewAgentConfigConfigMapRejectsBadHeartbeatInterval(t *testing.T) {
+	tests := []struct {
+		name    string
+		value   string
+		wantErr string
+	}{
+		{name: "negative", value: "-1s", wantErr: "agent.heartbeatInterval: must not be negative"},
+		{name: "overflows time.Duration", value: "999999999999999999h", wantErr: "Agent.HeartbeatInterval"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := newTestContext()
+			clients := mockKubeClientsForIntegrationTests()
+			bc := &BackendK8sCache{
+				clients:           clients,
+				envType:           nvidiaiov1.EnvTypeStage,
+				operatorNamespace: NVCAOperatorNamespace,
+			}
+			_, err := clients.K8s.CoreV1().ConfigMaps(NVCAOperatorNamespace).Create(ctx, &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      agentConfigMergeConfigMapName,
+					Namespace: NVCAOperatorNamespace,
+				},
+				Data: map[string]string{agentConfigFile: "agent:\n  heartbeatInterval: " + tt.value + "\n"},
+			}, metav1.CreateOptions{})
+			require.NoError(t, err)
+
+			nb := ngcManagedBackendWithAgentConfig(nvidiaiov1.AgentConfig{})
+			_, err = bc.newAgentConfigConfigMap(ctx, nb)
+			require.Error(t, err)
+			assert.False(t, nvcaoperatorerrors.IsFatal(err), "must not be fatal, or the operator crash-loops")
+			assert.False(t, isInvalidAgentConfigError(err), "must not touch AgentStatus; the running agent is unaffected")
+			assert.ErrorContains(t, err, tt.wantErr)
+		})
+	}
+}
+
+// TestNewAgentConfigConfigMapKeepsTimeoutDecodeMixedWithValidationFailureFatal
+// guards that an overflowing timeout does not mask an unrelated cfg.Validate()
+// failure: the mixed config is structurally invalid, so it stays fatal.
+func TestNewAgentConfigConfigMapKeepsTimeoutDecodeMixedWithValidationFailureFatal(t *testing.T) {
+	ctx := newTestContext()
+	clients := mockKubeClientsForIntegrationTests()
+	bc := &BackendK8sCache{
+		clients:           clients,
+		envType:           nvidiaiov1.EnvTypeStage,
+		operatorNamespace: NVCAOperatorNamespace,
+	}
+	_, err := clients.K8s.CoreV1().ConfigMaps(NVCAOperatorNamespace).Create(ctx, &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      agentConfigMergeConfigMapName,
+			Namespace: NVCAOperatorNamespace,
+		},
+		Data: map[string]string{agentConfigFile: "agent:\n  heartbeatInterval: 999999999999999999h\n  byooOtelCollector:\n    logSampling:\n      samplingPercentage: -1\n"},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	nb := ngcManagedBackendWithAgentConfig(nvidiaiov1.AgentConfig{})
+	_, err = bc.newAgentConfigConfigMap(ctx, nb)
+	require.Error(t, err)
+	assert.True(t, nvcaoperatorerrors.IsFatal(err))
+	assert.ErrorContains(t, err, "log sampling")
 }
 
 func TestOTelCollectorEnvUsesEffectiveRequestsNamespace(t *testing.T) {

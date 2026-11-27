@@ -9,6 +9,10 @@
         "optionalResourceQuantity": {
             "type": "string",
             "pattern": "^$|^[+-]?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([eE][+-]?[0-9]+|[numkMGTPE]|[KMGTPE]i)?$"
+        },
+        "optionalDuration": {
+            "type": "string",
+            "pattern": "^$|^[+-]?0$|^\\+?(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|\u00b5s|\u03bcs|ms|s|m|h))+$"
         }
     },
     "properties": {
@@ -57,13 +61,12 @@
                 },
                 "imageRepository": {
                     "type": "string",
-                    "description": "(OPTIONAL) Image repository of OpenTelemetry Collector sidecar. If not specified, it will be calculated based on image.repository (stg vs prod).",
+                    "description": "(OPTIONAL) Image repository of OpenTelemetry Collector sidecar. If not specified, it is nvcf-otel-collector under the registry path of image.repository (nvcr.io/nvidia/nvcf-byoc when image.repository has none).",
                     "default": ""
                 },
                 "imageTag": {
                     "type": "string",
-                    "description": "Image tag of OpenTelemetry Collector sidecar.",
-                    "default": "0.160.0-nv-0.2.5"
+                    "description": "Image tag of OpenTelemetry Collector sidecar."
                 },
                 "resources": {
                     "type": "object",
@@ -220,7 +223,7 @@
         },
         "clusterGroupID": {
             "type": "string",
-            "description": "Group ID of the Cluster for this NVCA instance to manage (REQUIRED when ngcConfig.clusterSource is \"self-managed\"; for \"helm-managed\" prefer helmManaged.clusterGroupID — this top-level value is used as a fallback if helmManaged.clusterGroupID is unset)",
+            "description": "Group ID of the Cluster for this NVCA instance to manage (REQUIRED when ngcConfig.clusterSource is \"self-managed\"; for \"helm-managed\" prefer helmManaged.clusterGroupID; this top-level value is used as a fallback if helmManaged.clusterGroupID is unset)",
             "default": ""
         },
         "clusterName": {
@@ -309,7 +312,38 @@
                 },
                 "otelCollector": {
                     "type": "object",
-                    "description": "Structured BYOO OTel collector rendering overrides."
+                    "description": "Structured BYOO OTel collector rendering overrides.",
+                    "properties": {
+                        "platformMetricsFederation": {
+                            "type": "object",
+                            "description": "Platform metrics federation scrape. Self-managed clusters disable it unless enabled or target is set.",
+                            "additionalProperties": false,
+                            "properties": {
+                                "enabled": {
+                                    "type": "boolean",
+                                    "description": "Render the federation scrape jobs. Unset keeps the cluster default."
+                                },
+                                "target": {
+                                    "type": "string",
+                                    "description": "host:port of a Prometheus-compatible server that serves /federate.",
+                                    "anyOf": [
+                                        {
+                                            "description": "DNS name or IPv4 address, then a port.",
+                                            "pattern": "^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*:[0-9]{1,5}$"
+                                        },
+                                        {
+                                            "description": "Bracketed IPv6 address that net.ParseIP accepts, then a port.",
+                                            "pattern": "^\\[((([0-9A-Fa-f]{1,4}:){6}|::([0-9A-Fa-f]{1,4}:){5}|([0-9A-Fa-f]{1,4})?::([0-9A-Fa-f]{1,4}:){4}|(([0-9A-Fa-f]{1,4}:)?[0-9A-Fa-f]{1,4})?::([0-9A-Fa-f]{1,4}:){3}|(([0-9A-Fa-f]{1,4}:){0,2}[0-9A-Fa-f]{1,4})?::([0-9A-Fa-f]{1,4}:){2}|(([0-9A-Fa-f]{1,4}:){0,3}[0-9A-Fa-f]{1,4})?::[0-9A-Fa-f]{1,4}:|(([0-9A-Fa-f]{1,4}:){0,4}[0-9A-Fa-f]{1,4})?::)([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9]))|(([0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4})?::[0-9A-Fa-f]{1,4}|(([0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4})?::)\\]:[0-9]{1,5}$"
+                                        }
+                                    ],
+                                    "not": {
+                                        "description": "Reject ports outside 1 through 65535.",
+                                        "pattern": ":(0+|655(3[6-9]|[4-9][0-9])|65[6-9][0-9]{2}|6[6-9][0-9]{3}|[7-9][0-9]{4})$"
+                                    }
+                                }
+                            }
+                        }
+                    }
                 },
                 "additionalResourceOverhead": {
                     "type": "object",
@@ -490,34 +524,42 @@
                     "properties": {
                         "credRenewInterval": {
                             "type": "string",
+                            "$ref": "#/definitions/optionalDuration",
                             "default": ""
                         },
                         "heartbeatInterval": {
                             "type": "string",
+                            "$ref": "#/definitions/optionalDuration",
                             "default": ""
                         },
                         "syncQueueInterval": {
                             "type": "string",
+                            "$ref": "#/definitions/optionalDuration",
                             "default": ""
                         },
                         "syncRequestStatusInterval": {
                             "type": "string",
+                            "$ref": "#/definitions/optionalDuration",
                             "default": ""
                         },
                         "syncAcknowledgeRequestInterval": {
                             "type": "string",
+                            "$ref": "#/definitions/optionalDuration",
                             "default": ""
                         },
                         "periodicInstanceStatusInterval": {
                             "type": "string",
+                            "$ref": "#/definitions/optionalDuration",
                             "default": ""
                         },
                         "icmsRequestAckInterval": {
                             "type": "string",
+                            "$ref": "#/definitions/optionalDuration",
                             "default": ""
                         },
                         "icmsRequestAckRetryTimeout": {
                             "type": "string",
+                            "$ref": "#/definitions/optionalDuration",
                             "default": ""
                         }
                     }
@@ -553,6 +595,12 @@
                             ]
                         }
                     }
+                },
+                "llmInferenceStopPause": {
+                    "type": "string",
+                    "$ref": "#/definitions/optionalDuration",
+                    "default": "",
+                    "description": "How long an LLM container function's inference container keeps serving after pod deletion while Pylon drains, as a Go duration between 10s and 1h (NVCA rejects other values). Empty keeps the agent's default (60s)."
                 }
             }
         },
@@ -697,6 +745,19 @@
                     "description": "Duration for determining if a worker is degraded (e.g., \"90m\", \"1h30m\")",
                     "default": ""
                 },
+                "workerContainerRestartCountToFailInstance": {
+                    "type": "integer",
+                    "description": "NVCA worker (utils) container restart count at which NVCA marks a function instance failed and replaces it. Other containers always use 3. 0 uses the NVCA default of 3",
+                    "default": 0,
+                    "minimum": 0,
+                    "maximum": 2147483647
+                },
+                "workerContainerRestartScoreDecayPeriod": {
+                    "type": "string",
+                    "description": "How long it takes the NVCA worker (utils) container restart score to drop by 1. Each worker restart adds 1, and NVCA replaces the instance when the score reaches workerContainerRestartCountToFailInstance (e.g., \"30m\", \"2h\"). Empty uses the NVCA default of 1h. To count every worker restart instead, add the CountAllWorkerRestarts feature flag to worker.featureFlags",
+                    "pattern": "^$|^0$|^([0-9]+(\\.[0-9]+)?(ns|us|ms|s|m|h))+$",
+                    "default": ""
+                },
                 "secretMirrorNamespace": {
                     "type": "string",
                     "description": "Default namespace to mirror custom secrets for nvcf workloads",
@@ -744,8 +805,23 @@
                         },
                         "imageTag": {
                             "type": "string",
-                            "description": "BYOO OpenTelemetry Collector image tag.",
-                            "default": "0.160.0-nv-0.2.5"
+                            "description": "BYOO OpenTelemetry Collector image tag."
+                        }
+                    }
+                },
+                "byooFluentBit": {
+                    "type": "object",
+                    "description": "Optional BYOO Fluent Bit image. When imageRepository is set, the chart passes BYOO_FLUENTBIT_CONTAINER to function and task workloads.",
+                    "properties": {
+                        "imageRepository": {
+                            "type": "string",
+                            "description": "Optional BYOO Fluent Bit image repository, including the registry. If unset, NVCA uses its built-in upstream Fluent Bit image.",
+                            "default": ""
+                        },
+                        "imageTag": {
+                            "type": "string",
+                            "description": "BYOO Fluent Bit image tag. Required when imageRepository is set.",
+                            "default": ""
                         }
                     }
                 },
@@ -1029,13 +1105,13 @@
                     "properties": {
                         "imageRepository": {
                             "type": "string",
-                            "description": "(OPTIONAL) Image repository of \"nvcf-image-credential-helper\". Only override this if you know what you are doing. If not specified, it will be calculated based on image.repository.",
+                            "description": "(OPTIONAL) Image repository of \"nvcf-image-credential-helper\". Only override this if you know what you are doing. If not specified, it is nvcf-image-credential-helper under the registry path of image.repository (nvcr.io/nvidia/nvcf-byoc when image.repository has none).",
                             "default": ""
                         },
                         "imageTag": {
                             "type": "string",
                             "description": "(REQUIRED) Image tag of \"nvcf-image-credential-helper\". Only override this if you know what you are doing.",
-                            "default": "0.11.1"
+                            "default": "0.11.4"
                         }
                     }
                 },
@@ -1049,13 +1125,12 @@
                         },
                         "imageRepository": {
                             "type": "string",
-                            "description": "(OPTIONAL) Image repository of \"otel-collector\". Only override this if you know what you are doing. If not specified, it will be calculated based on image.repository.",
+                            "description": "(OPTIONAL) Image repository of \"otel-collector\". Only override this if you know what you are doing. If not specified, it is nvcf-otel-collector under the registry path of image.repository (nvcr.io/nvidia/nvcf-byoc when image.repository has none).",
                             "default": ""
                         },
                         "imageTag": {
                             "type": "string",
-                            "description": "(REQUIRED) Image tag of \"otel-collector\". Only override this if you know what you are doing.",
-                            "default": "0.160.0-nv-0.2.5"
+                            "description": "(REQUIRED) Image tag of \"otel-collector\". Only override this if you know what you are doing."
                         }
                     }
                 }
@@ -1100,13 +1175,13 @@
                     "properties": {
                         "imageRepository": {
                             "type": "string",
-                            "description": "(OPTIONAL) Image repository of \"nvcf-image-credential-helper\". Only override this if you know what you are doing. If not specified, it will be calculated based on image.repository.",
+                            "description": "(OPTIONAL) Image repository of \"nvcf-image-credential-helper\". Only override this if you know what you are doing. If not specified, it is nvcf-image-credential-helper under the registry path of image.repository (nvcr.io/nvidia/nvcf-byoc when image.repository has none).",
                             "default": ""
                         },
                         "imageTag": {
                             "type": "string",
                             "description": "(REQUIRED) Image tag of \"nvcf-image-credential-helper\". Only override this if you know what you are doing.",
-                            "default": "0.11.1"
+                            "default": "0.11.4"
                         }
                     }
                 },
@@ -1120,13 +1195,12 @@
                         },
                         "imageRepository": {
                             "type": "string",
-                            "description": "(OPTIONAL) Image repository of \"otel-collector\". Only override this if you know what you are doing. If not specified, it will be calculated based on image.repository.",
+                            "description": "(OPTIONAL) Image repository of \"otel-collector\". Only override this if you know what you are doing. If not specified, it is nvcf-otel-collector under the registry path of image.repository (nvcr.io/nvidia/nvcf-byoc when image.repository has none).",
                             "default": ""
                         },
                         "imageTag": {
                             "type": "string",
-                            "description": "(REQUIRED) Image tag of \"otel-collector\". Only override this if you know what you are doing.",
-                            "default": "0.160.0-nv-0.2.5"
+                            "description": "(REQUIRED) Image tag of \"otel-collector\". Only override this if you know what you are doing."
                         }
                     }
                 },

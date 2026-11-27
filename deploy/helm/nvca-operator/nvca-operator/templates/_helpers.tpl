@@ -125,6 +125,11 @@ Render the effective chart-owned agent configuration. Top-level byoo/utils/
 storage/worker values provide the supported API. agentConfig.mergeConfig
 remains a legacy override and takes precedence for one minor-version
 transition.
+
+NVCA reads config keys case-insensitively. A mergeConfig key that differs
+from a chart-generated key only by case is renamed to the chart spelling and
+overrides the chart value. Rendering fails if mergeConfig or the effective
+configuration spells one key more than one way.
 */}}
 {{- define "nvcaop.effectiveAgentConfig" -}}
 {{- $byoo := .Values.byoo | default dict -}}
@@ -265,8 +270,16 @@ transition.
 {{- $_ := set $download "chunkSizeBytes" (int64 .chunkSizeBytes) -}}
 {{- end -}}
 {{- end -}}
+{{- $workload := dict -}}
 {{- if $download }}
-{{- $_ := set $config "workload" (dict "workerInitDownload" $download) -}}
+{{- $_ := set $workload "workerInitDownload" $download -}}
+{{- end -}}
+{{- /* worker.llmInferenceStopPause renders under workload.llmInferenceStopPause; empty keeps the agent's default. */ -}}
+{{- with $worker.llmInferenceStopPause }}
+{{- $_ := set $workload "llmInferenceStopPause" . -}}
+{{- end -}}
+{{- if $workload }}
+{{- $_ := set $config "workload" $workload -}}
 {{- end -}}
 {{- $agentConfig := .Values.agentConfig | default dict -}}
 {{- $mergeConfigData := $agentConfig.mergeConfig | default "" -}}
@@ -275,13 +288,80 @@ transition.
 {{- if hasKey $parsedMergeConfig "Error" -}}
 {{- fail (printf "agentConfig.mergeConfig contains invalid YAML: %s" $parsedMergeConfig.Error) -}}
 {{- end -}}
-{{- $config = mergeOverwrite $config ($parsedMergeConfig | default dict) -}}
+{{- $parsedMergeConfig = $parsedMergeConfig | default dict -}}
+{{- $_ := include "nvcaop.validateConfigKeyCase" (dict "value" $parsedMergeConfig "path" "" "source" "agentConfig.mergeConfig") -}}
+{{- $_ := include "nvcaop.alignOverrideKeyCase" (dict "base" $config "override" $parsedMergeConfig) -}}
+{{- $config = mergeOverwrite $config $parsedMergeConfig -}}
 {{- end -}}
+{{- $_ := include "nvcaop.validateConfigKeyCase" (dict "value" $config "path" "" "source" "effective agent configuration") -}}
 {{- $finalAgent := $config.agent | default dict -}}
 {{- if and $finalAgent.skipSelfDestruct $finalAgent.forceSelfDestruct -}}
 {{- fail "worker.skipSelfDestruct and worker.forceSelfDestruct cannot both be true (including via agentConfig.mergeConfig); NVCA rejects this combination at startup" -}}
 {{- end -}}
 {{- $config | toYaml -}}
+{{- end -}}
+
+{{/*
+Fail when a mapping in the agent configuration has keys that differ only by
+case. NVCA folds keys to lower case while iterating a map, so such keys
+resolve to an arbitrary value on each decode and the operator keeps rolling
+out the agent.
+Arguments: dict "value" <any> "path" <string> "source" <string>
+*/}}
+{{- define "nvcaop.validateConfigKeyCase" -}}
+{{- $value := .value -}}
+{{- if kindIs "map" $value -}}
+{{- $location := "at the top level" -}}
+{{- if .path -}}
+{{- $location = printf "under %q" .path -}}
+{{- end -}}
+{{- $seen := dict -}}
+{{- range $key := keys $value | sortAlpha -}}
+{{- $folded := lower $key -}}
+{{- if hasKey $seen $folded -}}
+{{- fail (printf "%s: keys %q and %q %s differ only by case; keep one spelling" $.source (get $seen $folded) $key $location) -}}
+{{- end -}}
+{{- $_ := set $seen $folded $key -}}
+{{- end -}}
+{{- range $key := keys $value | sortAlpha -}}
+{{- $childPath := ternary $key (printf "%s.%s" $.path $key) (eq $.path "") -}}
+{{- $_ := include "nvcaop.validateConfigKeyCase" (dict "value" (get $value $key) "path" $childPath "source" $.source) -}}
+{{- end -}}
+{{- else if kindIs "slice" $value -}}
+{{- range $index, $item := $value -}}
+{{- $_ := include "nvcaop.validateConfigKeyCase" (dict "value" $item "path" (printf "%s[%d]" $.path $index) "source" $.source) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Rename override keys in place to the spelling of the matching base key when
+the two differ only by case, so mergeOverwrite replaces the base value instead
+of keeping both spellings. Recurses into mappings present on both sides. The
+override must already pass nvcaop.validateConfigKeyCase.
+Arguments: dict "base" <map> "override" <map>
+*/}}
+{{- define "nvcaop.alignOverrideKeyCase" -}}
+{{- $base := .base -}}
+{{- $override := .override -}}
+{{- $baseKeys := dict -}}
+{{- range $key := keys $base | sortAlpha -}}
+{{- $_ := set $baseKeys (lower $key) $key -}}
+{{- end -}}
+{{- range $key := keys $override | sortAlpha -}}
+{{- $baseKey := get $baseKeys (lower $key) -}}
+{{- if $baseKey -}}
+{{- if ne $baseKey $key -}}
+{{- $_ := set $override $baseKey (get $override $key) -}}
+{{- $_ := unset $override $key -}}
+{{- end -}}
+{{- $baseValue := get $base $baseKey -}}
+{{- $overrideValue := get $override $baseKey -}}
+{{- if and (kindIs "map" $baseValue) (kindIs "map" $overrideValue) -}}
+{{- $_ := include "nvcaop.alignOverrideKeyCase" (dict "base" $baseValue "override" $overrideValue) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 
 {{/*
@@ -345,32 +425,73 @@ Usage: {{ include "nvcaop.jsonListOrEmpty" <list> }}
 {{- end -}}
 
 {{/*
-Get the imageCredHelper repository based on image.repository
-If imageRepository is explicitly set, use it. Otherwise, calculate it based on image.repository prefix.
+Registry path (registry plus org and team) of a repository: everything
+before the last path element. The credential helper and collector default
+to this path, so a sibling image lives next to image.repository wherever
+that is: the public org, staging, or any other registry path. A repository
+with no registry path falls back to the public path nvcr.io/nvidia/nvcf-byoc
+instead of a bare name, which a container runtime would resolve on Docker
+Hub.
+Usage: {{ include "nvcaop.imageRegistryPath" .Values.image.repository }}
+*/}}
+{{- define "nvcaop.imageRegistryPath" -}}
+{{- $parts := splitList "/" . -}}
+{{- if gt (len $parts) 1 -}}
+{{- join "/" (initial $parts) -}}
+{{- else -}}
+nvcr.io/nvidia/nvcf-byoc
+{{- end -}}
+{{- end -}}
+
+{{/*
+Get the imageCredHelper repository based on image.repository.
+If imageRepository is explicitly set, use it. Otherwise it is the sibling of
+image.repository: nvcf-image-credential-helper under the same registry path
+(see nvcaop.imageRegistryPath). The default image.repository therefore still
+resolves to nvcr.io/nvidia/nvcf-byoc/nvcf-image-credential-helper and staging
+to stg.nvcr.io/nvidia/nvcf-byoc/nvcf-image-credential-helper. An operator
+image from any other registry path gets the helper from that same path.
 Usage: {{ include "nvcaop.imageCredHelperRepository" (dict "imageRepository" .Values.helmManaged.imageCredHelper.imageRepository "defaultRepository" .Values.image.repository) }}
 */}}
 {{- define "nvcaop.imageCredHelperRepository" -}}
 {{- if .imageRepository -}}
 {{- .imageRepository -}}
-{{- else if hasPrefix "stg.nvcr.io/nvidia/nvcf-byoc" .defaultRepository -}}
-stg.nvcr.io/nvidia/nvcf-byoc/nvcf-image-credential-helper
 {{- else -}}
-nvcr.io/nvidia/nvcf-byoc/nvcf-image-credential-helper
+{{- include "nvcaop.imageRegistryPath" .defaultRepository }}/nvcf-image-credential-helper
 {{- end -}}
 {{- end -}}
 
 {{/*
-Get the OTel collector repository based on image.repository
-If imageRepository is explicitly set, use it. Otherwise, calculate it based on image.repository prefix.
+Get the OTel collector repository based on image.repository.
+If imageRepository is explicitly set, use it. Otherwise it is the sibling of
+image.repository, nvcf-otel-collector under the same registry path (see
+nvcaop.imageCredHelperRepository).
 Usage: {{ include "nvcaop.otelCollectorRepository" (dict "imageRepository" .Values.otelCollector.imageRepository "defaultRepository" .Values.image.repository) }}
 */}}
 {{- define "nvcaop.otelCollectorRepository" -}}
 {{- if .imageRepository -}}
 {{- .imageRepository -}}
-{{- else if hasPrefix "stg.nvcr.io/nvidia/nvcf-byoc" .defaultRepository -}}
-stg.nvcr.io/nvidia/nvcf-byoc/nvcf-otel-collector
 {{- else -}}
-nvcr.io/nvidia/nvcf-byoc/nvcf-otel-collector
+{{- include "nvcaop.imageRegistryPath" .defaultRepository }}/nvcf-otel-collector
+{{- end -}}
+{{- end -}}
+
+{{/*
+Return "true" when the operator would read OTEL_COLLECTOR_IMAGE_TAG: the
+collector is enabled at the top level, or the NVCFBackend this chart renders
+enables it without its own tag. The operator's built-in tag is not kept
+current, so the chart fails instead of leaving the tag unset in that case.
+*/}}
+{{- define "nvcaop.otelCollectorTagNeeded" -}}
+{{- $source := (.Values.ngcConfig).clusterSource | default "ngc-managed" -}}
+{{- $backend := dict -}}
+{{- if eq $source "self-managed" -}}
+{{- $backend = (.Values.selfManaged | default dict).otelCollector | default dict -}}
+{{- else if eq $source "helm-managed" -}}
+{{- $backend = (.Values.helmManaged | default dict).otelCollector | default dict -}}
+{{- end -}}
+{{- if or (.Values.otelCollector | default dict).enabled (and $backend.enabled (not $backend.imageTag)) -}}
+true
 {{- end -}}
 {{- end -}}
 
@@ -398,17 +519,28 @@ nvcr.io/nvidia/nvcf-byoc/byoo-otel-collector
 {{- end -}}
 
 {{/*
-Get the BYOO OTel collector image when its tag is configured.
+Get the BYOO OTel collector image when its tag is configured. values.yaml
+holds the only default tag, which the release bump updates. An empty or null
+tag renders nothing, so the chart sets no BYOO_OTEL_COLLECTOR_CONTAINER.
 */}}
 {{- define "nvcaop.byooOtelCollectorImage" -}}
 {{- $agent := .Values.agent | default dict -}}
 {{- $byooOtelCollector := $agent.byooOtelCollector | default dict -}}
-{{- $imageTag := "0.160.0-nv-0.2.5" -}}
-{{- if hasKey $byooOtelCollector "imageTag" -}}
-{{- $imageTag = $byooOtelCollector.imageTag -}}
+{{- with $byooOtelCollector.imageTag -}}
+{{- printf "%s:%s" (include "nvcaop.byooOtelCollectorRepository" (dict "imageRepository" ($byooOtelCollector.imageRepository | default "") "defaultRepository" $.Values.image.repository "clusterSource" (($.Values.ngcConfig).clusterSource | default "ngc-managed"))) . -}}
 {{- end -}}
-{{- if $imageTag -}}
-{{- printf "%s:%s" (include "nvcaop.byooOtelCollectorRepository" (dict "imageRepository" ($byooOtelCollector.imageRepository | default "") "defaultRepository" .Values.image.repository "clusterSource" ((.Values.ngcConfig).clusterSource | default "ngc-managed"))) $imageTag -}}
+{{- end -}}
+
+{{/*
+Get the BYOO Fluent Bit image when agent.byooFluentBit.imageRepository is set.
+Otherwise return nothing so NVCA keeps its built-in upstream Fluent Bit image.
+Usage: {{ include "nvcaop.byooFluentBitImage" . }}
+*/}}
+{{- define "nvcaop.byooFluentBitImage" -}}
+{{- $agent := .Values.agent | default dict -}}
+{{- $byooFluentBit := $agent.byooFluentBit | default dict -}}
+{{- with $byooFluentBit.imageRepository -}}
+{{- printf "%s:%s" . (required "agent.byooFluentBit.imageTag is required when agent.byooFluentBit.imageRepository is set" $byooFluentBit.imageTag) -}}
 {{- end -}}
 {{- end -}}
 

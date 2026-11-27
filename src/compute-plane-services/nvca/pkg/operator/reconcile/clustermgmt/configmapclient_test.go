@@ -27,7 +27,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	nvidiaiov1 "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvcf/v1"
+	nvidiaiov1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvcf/v1"
 )
 
 func dummyFetcher(yaml string, err error) func(context.Context) (*corev1.ConfigMap, error) {
@@ -119,6 +119,19 @@ agent:
 		require.NoError(t, err)
 		assert.False(t, found)
 		assert.Empty(t, cfg.HelmReValStageOAuthTokenURL)
+	})
+
+	t.Run("maps oauth endpoints when the worker restart threshold is invalid", func(t *testing.T) {
+		cfg, found, err := AgentConfigFromClusterDTO(context.Background(), `
+agent:
+  helmReValStageOAuthTokenURL: "https://chart-stage-reval-oauth.example.test/token"
+clusterConfigurations:
+  NVCAWorkerContainerRestartCountToFailInstance: "five"
+`)
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.Equal(t, "https://chart-stage-reval-oauth.example.test/token", cfg.HelmReValStageOAuthTokenURL)
+		assert.Zero(t, cfg.NVCFWorkerConfig.WorkerContainerRestartCountToFailInstance)
 	})
 
 	t.Run("invalid yaml returns an error", func(t *testing.T) {

@@ -23,8 +23,17 @@ pub(crate) fn get_select_locks_stmt(keyspace: &str) -> String {
     )
 }
 
-pub(crate) fn get_delete_locks_stmt(keyspace: &str) -> String {
-    format!("DELETE FROM {}.locks WHERE lock_name = ?;", keyspace)
+/// LWT conditional delete: only removes the lock if node_id and acquired_at still match
+/// this acquisition, so a stale holder cannot delete a lock acquired after expiry,
+/// whether by another node or by the same node again.
+/// Returns `[applied]=true` if the row was deleted. When not applied, a live row's
+/// node_id/acquired_at come back too (re-acquired); a missing row has none (expired).
+/// Bind order: (lock_name, node_id, acquired_at)
+pub(crate) fn get_stmt_delete_lock_if_owner(keyspace: &str) -> String {
+    format!(
+        "DELETE FROM {}.locks WHERE lock_name = ? IF node_id = ? AND acquired_at = ?",
+        keyspace,
+    )
 }
 
 // healthy_nodes table
@@ -63,14 +72,15 @@ pub(crate) fn get_stmt_insert_to_locks(keyspace: &str) -> String {
     )
 }
 
-// LWT conditional update — only refreshes TTL if node_id still matches this node.
+// LWT conditional update — only refreshes TTL if this acquisition is still current.
 // Refresh every non-key lock column so Cassandra's per-cell TTL semantics
-// cannot leave a partially expired row behind.
-// Returns [applied]=true if the row was updated, false if another node now owns the lock.
-// Bind order: (ttl_seconds, node_id, acquired_at, lock_name, node_id)
+// cannot leave a partially expired row behind. Keep acquired_at unchanged: it
+// is the generation token used to distinguish a reacquisition by the same node.
+// Returns [applied]=true if the row was updated, false if ownership changed.
+// Bind order: (ttl_seconds, node_id, acquired_at, lock_name, node_id, acquired_at)
 pub(crate) fn get_stmt_refresh_lock(keyspace: &str) -> String {
     format!(
-        "UPDATE {}.locks USING TTL ? SET node_id = ?, acquired_at = ? WHERE lock_name = ? IF node_id = ?",
+        "UPDATE {}.locks USING TTL ? SET node_id = ?, acquired_at = ? WHERE lock_name = ? IF node_id = ? AND acquired_at = ?",
         keyspace,
     )
 }
@@ -99,16 +109,24 @@ pub(crate) fn get_stmt_insert_to_recently_invoked_functions(
 #[cfg(test)]
 mod tests {
     use super::{
-        get_select_recently_invoked_functions_in_token_range_stmt,
+        get_select_recently_invoked_functions_in_token_range_stmt, get_stmt_delete_lock_if_owner,
         get_stmt_insert_to_recently_invoked_functions, get_stmt_refresh_lock,
     };
+
+    #[test]
+    fn delete_lock_is_conditional_on_owner() {
+        let statement = get_stmt_delete_lock_if_owner("test_keyspace");
+
+        assert!(statement.contains("WHERE lock_name = ?"));
+        assert!(statement.contains("IF node_id = ? AND acquired_at = ?"));
+    }
 
     #[test]
     fn refresh_lock_renews_every_non_key_column() {
         let statement = get_stmt_refresh_lock("test_keyspace");
 
         assert!(statement.contains("SET node_id = ?, acquired_at = ?"));
-        assert!(statement.contains("IF node_id = ?"));
+        assert!(statement.contains("IF node_id = ? AND acquired_at = ?"));
     }
 
     #[test]

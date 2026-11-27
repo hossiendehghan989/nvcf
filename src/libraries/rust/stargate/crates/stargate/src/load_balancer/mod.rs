@@ -36,6 +36,9 @@ mod random;
 mod request;
 mod round_robin;
 mod router;
+#[cfg(test)]
+pub(crate) mod routing_methods;
+mod session;
 mod target_state;
 #[cfg(test)]
 mod tests;
@@ -58,5 +61,7 @@ pub use request::{LoadBalancerCandidateChoice, LoadBalancerDecision, LoadBalance
 pub use router::{
     LoadBalancerAlgorithmResolution, LoadBalancerCandidateSelection, LoadBalancerRouter,
 };
+pub use session::{LastClusterHint, SessionClassification, SessionState};
+pub(crate) use session::{record_session_selection, record_session_state};
 pub(crate) use target_state::LoadBalancerDefinition;
 pub use target_state::LoadBalancerTargetState;

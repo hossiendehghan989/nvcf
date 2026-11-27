@@ -28,13 +28,14 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/retry"
 
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/core"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/core"
 
-	nvcametrics "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/metrics"
-	modelcachetypes "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/metrics/modelcachetypes"
-	nvcav2beta1 "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
-	nvcastorage "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/storage"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/types"
+	nvcametrics "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics"
+	modelcachetypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics/modelcachetypes"
+	nvcak8sutil "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
+	nvcav2beta1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
+	nvcastorage "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/storage"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
 )
 
 // regularModelCacheSelection parses the storage selection persisted on a
@@ -73,6 +74,10 @@ func (c K8sComputeBackend) setupRWXReadOnlyModelCachingForRequest(
 	initJob *batchv1.Job,
 	selection *nvcastorage.PersistedModelCacheStorageSelection,
 ) (ModelCachingState, string) {
+	// The legacy flow already holds this lock. Taking it here keeps the cleanup retry from
+	// deleting a writer or claim that this setup has just created for the same cache handle.
+	c.bk8s.modelCacheMtx.Lock()
+	defer c.bk8s.modelCacheMtx.Unlock()
 	log := core.GetLogger(ctx)
 	metrics := nvcametrics.FromContext(ctx)
 	record := func(result, reason string) {
@@ -81,6 +86,11 @@ func (c K8sComputeBackend) setupRWXReadOnlyModelCachingForRequest(
 		}
 	}
 	fail := func(reason string, err error) (ModelCachingState, string) {
+		if nvcak8sutil.IsTransientK8sError(err) {
+			log.WithError(err).Debugf("transient shared model cache error for request %v/%v, retrying",
+				req.Namespace, req.Name)
+			return ModelCachingInProgress, ""
+		}
 		log.WithError(err).Errorf("regular model cache on a shared claim failed for request %v/%v, model caching will be disabled",
 			req.Namespace, req.Name)
 		record(modelcachetypes.ResultFailure, reason)
@@ -140,9 +150,9 @@ func (c K8sComputeBackend) setupRWXReadOnlyModelCachingForRequest(
 			job.Spec.Template.Annotations = map[string]string{}
 		}
 		job.Spec.Template.Annotations[nvcastorage.ModelCacheWriterPVCUIDAnnotationKey] = string(current.UID)
-		if selection.WriterIdentity == nvcastorage.ModelCacheWriterIdentityRoot {
-			runSharedClaimWriterAsRoot(job)
-		}
+		// The identity decision and the elevation live in pkg/storage so the
+		// Helm shared-filesystem path applies the same rule.
+		nvcastorage.ApplySharedClaimWriterIdentity(job, selection.WriterIdentity)
 		if _, err := jobs.Create(ctx, job, metav1.CreateOptions{}); err != nil && !errors.IsAlreadyExists(err) {
 			return fail(modelcachetypes.ReasonPVCSetupFailed, fmt.Errorf("create writer job %s: %w", job.Name, err))
 		}
@@ -155,14 +165,13 @@ func (c K8sComputeBackend) setupRWXReadOnlyModelCachingForRequest(
 	case InitCacheJobInProgress:
 		return ModelCachingInProgress, current.Name
 	case InitCacheJobFailed:
-		background := metav1.DeletePropagationBackground
-		if err := jobs.Delete(ctx, initJob.Name, metav1.DeleteOptions{PropagationPolicy: &background}); err != nil && !errors.IsNotFound(err) {
-			log.WithError(err).Warnf("failed to delete failed writer job %s", initJob.Name)
+		if err := c.bk8s.markModelCachingFailed(ctx, req); err != nil {
+			log.WithError(err).Warnf("failed to record model caching failure for request %v/%v", req.Namespace, req.Name)
+			return ModelCachingInProgress, current.Name
 		}
-		// Unpopulated and ours to retry: remove the claim so the next request
-		// starts clean. A populated claim never reaches this branch.
-		if err := pvcs.Delete(ctx, current.Name, metav1.DeleteOptions{}); err != nil && !errors.IsNotFound(err) {
-			log.WithError(err).Warnf("failed to delete unpopulated shared cache claim %s", current.Name)
+		// No Job UID: this pass holds modelCacheMtx from the Job state check through the delete.
+		if err := c.removeFailedSharedWriter(ctx, initJob.Name, "", current.Name); err != nil {
+			log.WithError(err).Warn("failed to cleanup shared model cache, will retry")
 		}
 		return fail(modelcachetypes.ReasonInitJobFailed, fmt.Errorf("writer job %s failed", initJob.Name))
 	case InitCacheJobCompleted:
@@ -188,6 +197,39 @@ func (c K8sComputeBackend) setupRWXReadOnlyModelCachingForRequest(
 		return ModelCachingCompleted, current.Name
 	}
 	return ModelCachingInProgress, current.Name
+}
+
+// removeFailedSharedWriter removes a failed shared writer: the claim first, unless it has been
+// populated, and the failed Job last. A populated claim is never deleted, because other requests may be
+// mounting it. The Job is the retry marker: if the claim cannot be removed the Job stays and a later pass
+// finishes the cleanup, and if only the Job delete fails a later pass removes it, since a shared writer
+// carries its claim UID and so proves it is ours without the claim. Failures are returned for retry.
+func (c K8sComputeBackend) removeFailedSharedWriter(ctx context.Context, jobName, jobUID, claimName string) error {
+	pvcs := c.clients.K8s.CoreV1().PersistentVolumeClaims(c.bk8s.podInstanceNamespace)
+	claim, err := pvcs.Get(ctx, claimName, metav1.GetOptions{})
+	switch {
+	case err == nil:
+		if claim.Labels[nvcastorage.ModelCachePopulatedLabelKey] != nvcastorage.ModelCachePopulatedLabelValue {
+			// The precondition keeps a claim recreated since the Get from being deleted.
+			opts := metav1.DeleteOptions{Preconditions: metav1.NewUIDPreconditions(string(claim.UID))}
+			if err := pvcs.Delete(ctx, claimName, opts); err != nil && !errors.IsNotFound(err) {
+				return fmt.Errorf("delete unpopulated shared cache claim %s, keeping writer job %s: %w", claimName, jobName, err)
+			}
+		}
+	case !errors.IsNotFound(err):
+		return fmt.Errorf("get shared cache claim %s, keeping writer job %s: %w", claimName, jobName, err)
+	}
+	background := metav1.DeletePropagationBackground
+	jobs := c.clients.K8s.BatchV1().Jobs(c.bk8s.podInstanceNamespace)
+	jobOpts := metav1.DeleteOptions{PropagationPolicy: &background}
+	if jobUID != "" {
+		// Delete only the Job that was inspected, not a writer recreated since.
+		jobOpts.Preconditions = metav1.NewUIDPreconditions(jobUID)
+	}
+	if err := jobs.Delete(ctx, jobName, jobOpts); err != nil && !errors.IsNotFound(err) {
+		return fmt.Errorf("delete failed writer job %s: %w", jobName, err)
+	}
+	return nil
 }
 
 // sharedClaimFromArtifact turns the artifact's ReadWriteOnce writer claim into
@@ -315,56 +357,4 @@ func regularModelCacheKeepsSharedClaim(req *nvcav2beta1.ICMSRequest) bool {
 	return err == nil && present &&
 		selection.Mode == nvcastorage.ModelCacheSelectionDurable &&
 		selection.Transition == nvcastorage.ModelCacheTransitionRWXReadOnly
-}
-
-// runSharedClaimWriterAsRoot makes the containers that write the shared
-// (ReadWriteMany) claim run as root. It is applied only when the persisted
-// selection recorded the root writer identity, which the storage resolver
-// sets from the live CSIDriver or an explicit catalog entry: the translator
-// relies on the pod fsGroup to make the volume writable by the non-root
-// writer, but Kubernetes applies fsGroup only under the File fsGroupPolicy.
-// Drivers that declare ReadWriteOnceWithFSType, as OCI FSS and a default
-// NetApp Trident install do, skip ReadWriteMany volumes, so a fresh claim's
-// root stays owned by root and the writer fails on its first mkdir with
-// "permission denied". Drivers that apply fsGroup, as Weka does by default,
-// and selections persisted before the identity existed keep the non-root
-// writer. There is exactly one writer per handle, it only populates the cache,
-// and it writes world-readable files, so running it as root where required
-// keeps the read-only readers unprivileged.
-//
-// Only containers with a read-write mount of the claim are changed, init
-// containers included since validateSharedClaimWriterJob accepts one as the
-// writer; sidecars and other containers keep their identity. RunAsNonRoot is
-// set to false explicitly: the container value is what overrides a pod-level
-// runAsNonRoot of true, which would otherwise make the kubelet refuse to
-// start a uid 0 container.
-func runSharedClaimWriterAsRoot(job *batchv1.Job) {
-	root := int64(0)
-	notRequired := false
-	spec := &job.Spec.Template.Spec
-	for _, list := range [][]corev1.Container{spec.InitContainers, spec.Containers} {
-		for i := range list {
-			c := &list[i]
-			if !mountsSharedClaimReadWrite(c) {
-				continue
-			}
-			if c.SecurityContext == nil {
-				c.SecurityContext = &corev1.SecurityContext{}
-			}
-			c.SecurityContext.RunAsUser = &root
-			c.SecurityContext.RunAsGroup = &root
-			c.SecurityContext.RunAsNonRoot = &notRequired
-		}
-	}
-}
-
-// mountsSharedClaimReadWrite reports whether a container mounts the model
-// volume read-write, the same test validateSharedClaimWriterJob applies.
-func mountsSharedClaimReadWrite(c *corev1.Container) bool {
-	for _, m := range c.VolumeMounts {
-		if m.Name == ModelVolumeName && !m.ReadOnly {
-			return true
-		}
-	}
-	return false
 }

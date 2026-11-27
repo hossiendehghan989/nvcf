@@ -34,9 +34,9 @@ import (
 	"strings"
 	"text/template"
 
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/auth"
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/core"
-	nvcaconfig "github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/types/nvca/config"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/auth"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/core"
+	nvcaconfig "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/types/nvca/config"
 	"github.com/sirupsen/logrus"
 	yamlv3 "gopkg.in/yaml.v3"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
@@ -53,16 +53,16 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/yaml"
 
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/clustervalidator"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/transporttls"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
-	nvidiaiov1 "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvcf/v1"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
-	nvcaoperatorerrors "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/operator/internal/errors"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/operator/reconcile/clustermgmt"
-	nvcaoptypes "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/operator/types"
-	nvcastorage "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/storage"
-	nvcatypes "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/types"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/clustervalidator"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/transporttls"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
+	nvidiaiov1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvcf/v1"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
+	nvcaoperatorerrors "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/internal/errors"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/reconcile/clustermgmt"
+	nvcaoptypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/types"
+	nvcastorage "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/storage"
+	nvcatypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
 )
 
 const (
@@ -1052,7 +1052,7 @@ func (bc *BackendK8sCache) setupNVCARBAC(ctx context.Context, nb *nvidiaiov1.NVC
 func (bc *BackendK8sCache) mirrorConfigMap(ctx context.Context, nb *nvidiaiov1.NVCFBackend, srcName string) error {
 	log := core.GetLogger(ctx)
 
-	srcCM, err := bc.clients.K8s.CoreV1().ConfigMaps(NVCAOperatorNamespace).Get(ctx, srcName, metav1.GetOptions{})
+	srcCM, err := bc.clients.K8s.CoreV1().ConfigMaps(bc.chartNamespace()).Get(ctx, srcName, metav1.GetOptions{})
 	if err != nil {
 		log.Errorf("failed to get source configmap %v", srcName)
 		return err
@@ -1077,12 +1077,12 @@ func (bc *BackendK8sCache) mirrorConfigMap(ctx context.Context, nb *nvidiaiov1.N
 // ships the ConfigMap has converged.
 func (bc *BackendK8sCache) setupStorageCapabilityCatalogConfigMap(ctx context.Context, nb *nvidiaiov1.NVCFBackend) error {
 	log := core.GetLogger(ctx)
-	srcCM, err := bc.clients.K8s.CoreV1().ConfigMaps(NVCAOperatorNamespace).Get(
+	srcCM, err := bc.clients.K8s.CoreV1().ConfigMaps(bc.chartNamespace()).Get(
 		ctx, nvcastorage.StorageCapabilityConfigMapName, metav1.GetOptions{})
 	if err != nil {
 		if k8serr.IsNotFound(err) {
 			log.Warnf("%v/%v configmap not found, not mirroring the storage capability catalog into %v",
-				NVCAOperatorNamespace, nvcastorage.StorageCapabilityConfigMapName, getSystemNamespace(nb))
+				bc.chartNamespace(), nvcastorage.StorageCapabilityConfigMapName, getSystemNamespace(nb))
 			return nil
 		}
 		return err
@@ -1105,7 +1105,7 @@ func (bc *BackendK8sCache) setupStorageCapabilityCatalogConfigMap(ctx context.Co
 func (bc *BackendK8sCache) setupGPUProfilingConfigMap(ctx context.Context, nb *nvidiaiov1.NVCFBackend) error {
 	log := core.GetLogger(ctx)
 
-	srcCM, err := bc.clients.K8s.CoreV1().ConfigMaps(NVCAOperatorNamespace).Get(ctx, nvcfGPUProfilingConfigMapName, metav1.GetOptions{})
+	srcCM, err := bc.clients.K8s.CoreV1().ConfigMaps(bc.chartNamespace()).Get(ctx, nvcfGPUProfilingConfigMapName, metav1.GetOptions{})
 	if err != nil {
 		if k8serr.IsNotFound(err) {
 			log.Debugf("%v configmap not found, skipping GPU profiling config mirror", nvcfGPUProfilingConfigMapName)
@@ -1410,6 +1410,7 @@ func (bc *BackendK8sCache) newAgentConfigConfigMap(
 	if err := validateMergedAgentConfig(nb, mergeCfg); err != nil {
 		return nil, err
 	}
+	mergeCfg = applySelfManagedBYOODefaults(nb, mergeCfg)
 	cb, err := encodeAgentConfig(cfg, mergeCfg, nb.Spec.AgentConfig.NATSURL, agentHostOverrideConfig(nb, bc.envType))
 	if err != nil {
 		return nil, fmt.Errorf("encode config: %w", err)
@@ -1440,7 +1441,16 @@ func requestsNamespaceSetupError(requestsNamespace string, err error) error {
 
 // validateMergedAgentConfig rejects agent-config-merge values that would make a
 // new agent fail at startup, so the operator keeps the running agent instead
-// of rolling out a configuration it knows is broken.
+// of rolling out a configuration it knows is broken. SyncNVCFBackendHealth
+// also calls this directly to keep reporting Unhealthy for a running agent
+// kept alive only because its replacement configuration was rejected.
+//
+// Checks that DecodeConfig's own cfg.Validate() already covers (such as a
+// negative worker.timeouts interval) do not need a second
+// check here: both callers reach mergeCfg through getRawAgentConfigToMerge,
+// which classifies that failure before a value this invalid can reach here.
+// This function covers validation that depends on data outside Config, such
+// as the NVCFBackend's GPU discovery mode.
 func validateMergedAgentConfig(nb *nvidiaiov1.NVCFBackend, mergeCfg nvcaconfig.Config) error {
 	if err := validateGPUDiscoveryConfig(nb, mergeCfg); err != nil {
 		return err
@@ -1579,6 +1589,11 @@ func (bc *BackendK8sCache) getAgentConfigToMerge(ctx context.Context) (nvcaconfi
 		mergeCfg.Workload.TransportTLS = operatorCfg.Workload.TransportTLS
 	}
 	if err := validateAgentConfigToMerge(mergeCfg); err != nil {
+		// mergeCfg already passed cfg.Validate() once inside
+		// getRawAgentConfigToMerge's DecodeConfig call above, so the only way
+		// this second validateAgentConfigToMerge call can still fail is the
+		// operator-config TransportTLS overlay a few lines up introducing a
+		// new TLS misconfiguration. That stays fatal.
 		return nvcaconfig.Config{}, false,
 			nvcaoperatorerrors.FatalError(fmt.Errorf("invalid combined NVCA agent configuration: %w", err))
 	}
@@ -1635,6 +1650,29 @@ func isResourceQuantityDecodeError(err error) bool {
 	return strings.Contains(err.Error(), "decode resource ")
 }
 
+// isAgentTimeConfigError reports whether DecodeConfig's cfg.Validate() stage
+// failed specifically on AgentTimeConfig.Validate()'s negative-duration check,
+// or while decoding an agent timeout interval that time.ParseDuration rejects
+// (for example a value that overflows time.Duration). Both are identified by
+// typed errors.
+// A negative worker.timeouts interval is a recoverable agent-config-merge
+// content problem, like a malformed resource.Quantity, not evidence of a
+// corrupt ConfigMap or an operator bug. This intentionally does not match
+// every cfg.Validate() failure: some, such as
+// workload.stargateQUICInsecure=true with transportTLS.trustMode=bundle, are
+// structural misconfigurations that TestGetAgentConfigToMerge_Rejects*AsFatal
+// requires stay fatal.
+func isAgentTimeConfigError(err error) bool {
+	var negative *nvcaconfig.NegativeDurationError
+	var decode *nvcaconfig.AgentTimeDecodeError
+	return errors.As(err, &negative) || errors.As(err, &decode)
+}
+
+func isKeyConflictError(err error) bool {
+	var target *nvcaconfig.KeyConflictError
+	return errors.As(err, &target)
+}
+
 func (bc *BackendK8sCache) getRawAgentConfigToMerge(ctx context.Context) (nvcaconfig.Config, bool, error) {
 	log := core.GetLogger(ctx)
 	cm, err := bc.clients.K8s.CoreV1().ConfigMaps(bc.operatorNamespace).Get(ctx, agentConfigMergeConfigMapName, metav1.GetOptions{})
@@ -1653,8 +1691,16 @@ func (bc *BackendK8sCache) getRawAgentConfigToMerge(ctx context.Context) (nvcaco
 	cfg, err := nvcaconfig.DecodeConfig([]byte(data))
 	if err != nil {
 		wrappedErr := fmt.Errorf("invalid %s: %w", agentConfigMergeConfigMapName, err)
-		if isResourceQuantityDecodeError(err) {
+		if isResourceQuantityDecodeError(err) || isKeyConflictError(err) {
 			return nvcaconfig.Config{}, false, &invalidAgentConfigError{err: wrappedErr}
+		}
+		if isAgentTimeConfigError(err) {
+			// Not fatal and not invalidAgentConfigError: the running agent is
+			// unaffected by a rejected value (the new config was never
+			// applied), so agent health stays independent of config issues
+			// and AgentStatus is left alone. The field name and value are in
+			// this error, logged by the caller.
+			return nvcaconfig.Config{}, false, wrappedErr
 		}
 		return nvcaconfig.Config{}, false, nvcaoperatorerrors.FatalError(wrappedErr)
 	}
@@ -1933,6 +1979,13 @@ func (bc *BackendK8sCache) mergeAgentConfigs(nb *nvidiaiov1.NVCFBackend) nvidiai
 	if nb.Spec.ClusterSource == nvcaoptypes.ClusterSourceNGCManaged {
 		// NGC-managed: Use NGC-provided worker config
 		config.NVCFWorkerConfig = nb.Spec.AgentConfig.NVCFWorkerConfig
+		// An explicit NGC value wins; otherwise honor the helm-supplied operator value.
+		if config.NVCFWorkerConfig.WorkerContainerRestartCountToFailInstance <= 0 {
+			config.NVCFWorkerConfig.WorkerContainerRestartCountToFailInstance = bc.nvcfWorkerConfig.WorkerContainerRestartCountToFailInstance
+		}
+		if config.NVCFWorkerConfig.WorkerContainerRestartScoreDecayPeriod <= 0 {
+			config.NVCFWorkerConfig.WorkerContainerRestartScoreDecayPeriod = bc.nvcfWorkerConfig.WorkerContainerRestartScoreDecayPeriod
+		}
 	} else {
 		// Helm-managed: Use local worker config
 		config.NVCFWorkerConfig = bc.nvcfWorkerConfig
@@ -1982,11 +2035,7 @@ func (bc *BackendK8sCache) getEffectiveAgentConfig(ctx context.Context, nb *nvid
 
 	var configMapGetter func(ctx context.Context, name string, opts metav1.GetOptions) (*corev1.ConfigMap, error)
 	if bc.clients != nil && bc.clients.K8s != nil {
-		namespace := bc.operatorNamespace
-		if namespace == "" {
-			namespace = NVCAOperatorNamespace
-		}
-		configMapGetter = bc.clients.K8s.CoreV1().ConfigMaps(namespace).Get
+		configMapGetter = bc.clients.K8s.CoreV1().ConfigMaps(bc.chartNamespace()).Get
 	}
 
 	chartDefaults, found, err := bc.getChartDefaultAgentConfig(ctx, configMapGetter)
@@ -2633,6 +2682,12 @@ func (bc *BackendK8sCache) newAgentConfig(ctx context.Context, nb *nvidiaiov1.NV
 	// Apply worker config
 	if effectiveConfig.NVCFWorkerConfig.WorkerDegradationPeriod != 0 {
 		cfg.Workload.WorkerDegradationTimeout = effectiveConfig.NVCFWorkerConfig.WorkerDegradationPeriod
+	}
+	if effectiveConfig.NVCFWorkerConfig.WorkerContainerRestartCountToFailInstance > 0 {
+		cfg.Workload.WorkerContainerRestartCountToFailInstance = effectiveConfig.NVCFWorkerConfig.WorkerContainerRestartCountToFailInstance
+	}
+	if effectiveConfig.NVCFWorkerConfig.WorkerContainerRestartScoreDecayPeriod > 0 {
+		cfg.Workload.WorkerContainerRestartScoreDecayPeriod = effectiveConfig.NVCFWorkerConfig.WorkerContainerRestartScoreDecayPeriod
 	}
 
 	if effectiveConfig.NVCFWorkerConfig.CacheMountOptionsEnabled {

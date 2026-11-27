@@ -20,7 +20,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -195,6 +197,8 @@ type BYOOOTelCollectorConfig struct {
 	LogBatch       BYOOOTelBatchConfig          `mapstructure:"logBatch" yaml:"logBatch,omitempty" json:"logBatch,omitempty"`
 	LogSampling    BYOOOTelLogSamplingConfig    `mapstructure:"logSampling" yaml:"logSampling,omitempty" json:"logSampling,omitempty"`
 	TraceSampling  BYOOOTelSamplingConfig       `mapstructure:"traceSampling" yaml:"traceSampling,omitempty" json:"traceSampling,omitempty"`
+	// PlatformMetricsFederation configures the platform metrics federation scrape on Kubernetes backends.
+	PlatformMetricsFederation BYOOOTelPlatformMetricsFederationConfig `mapstructure:"platformMetricsFederation" yaml:"platformMetricsFederation,omitempty" json:"platformMetricsFederation,omitempty"`
 }
 
 const (
@@ -209,7 +213,8 @@ func (c BYOOOTelCollectorConfig) IsZero() bool {
 		c.Batch.IsZero() &&
 		c.LogBatch.IsZero() &&
 		c.LogSampling.IsZero() &&
-		c.TraceSampling.IsZero()
+		c.TraceSampling.IsZero() &&
+		c.PlatformMetricsFederation.IsZero()
 }
 
 // EnvVars returns the BYOO collector env vars for the structured config.
@@ -230,13 +235,61 @@ func (c BYOOOTelCollectorConfig) EnvVars() []corev1.EnvVar {
 	}}
 }
 
-// Validate rejects BYOO OTel sampler settings that the pinned collector cannot apply safely.
+// Validate rejects BYOO OTel sampler and federation settings that the pinned collector cannot apply safely.
 func (c BYOOOTelCollectorConfig) Validate() error {
 	if err := c.LogSampling.validate(); err != nil {
 		return fmt.Errorf("log sampling: %w", err)
 	}
 	if err := c.TraceSampling.validate(); err != nil {
 		return fmt.Errorf("trace sampling: %w", err)
+	}
+	if err := c.PlatformMetricsFederation.validate(); err != nil {
+		return fmt.Errorf("platform metrics federation: %w", err)
+	}
+	return nil
+}
+
+// BYOOOTelPlatformMetricsFederationConfig configures the BYOO collector scrape
+// jobs that read platform metrics (worker, NVCA, cAdvisor, kube-state-metrics,
+// and DCGM) from a Prometheus-compatible /federate endpoint. It applies to
+// Kubernetes backends only. An unset config keeps the collector default.
+type BYOOOTelPlatformMetricsFederationConfig struct {
+	// Enabled turns the federation scrape jobs on or off. When unset, the jobs
+	// are rendered.
+	Enabled *bool `mapstructure:"enabled" yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	// Target is the host:port of the server that serves /federate. When empty,
+	// the collector uses its built-in target.
+	Target string `mapstructure:"target" yaml:"target,omitempty" json:"target,omitempty"`
+}
+
+// IsZero returns true when neither enabled nor target is set.
+func (c BYOOOTelPlatformMetricsFederationConfig) IsZero() bool {
+	return c.Enabled == nil && c.Target == ""
+}
+
+var byooOTelFederationHostPattern = regexp.MustCompile(
+	`^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$`)
+
+func (c BYOOOTelPlatformMetricsFederationConfig) validate() error {
+	if c.Target == "" {
+		return nil
+	}
+	return validateBYOOOTelFederationTarget(c.Target)
+}
+
+// validateBYOOOTelFederationTarget accepts a DNS name or IP address with a
+// port, such as prometheus.monitoring.svc.cluster.local:9090.
+func validateBYOOOTelFederationTarget(target string) error {
+	host, port, err := net.SplitHostPort(target)
+	if err != nil {
+		return fmt.Errorf("target %q must be host:port: %w", target, err)
+	}
+	if net.ParseIP(host) == nil && !byooOTelFederationHostPattern.MatchString(host) {
+		return fmt.Errorf("target %q must use a DNS name or IP address as its host", target)
+	}
+	portNumber, err := strconv.Atoi(port)
+	if err != nil || portNumber < 1 || portNumber > 65535 {
+		return fmt.Errorf("target %q must use a port between 1 and 65535", target)
 	}
 	return nil
 }
@@ -726,6 +779,20 @@ type AgentTimeConfig struct {
 	ICMSRequestAckRetryTimeout     time.Duration `yaml:",omitempty"`
 }
 
+// NegativeDurationError reports a negative agent timeout interval. Callers
+// detect it with errors.As to tell a recoverable bad timeout value apart from
+// other config validation failures.
+//
+// +k8s:deepcopy-gen=false
+type NegativeDurationError struct {
+	Field string
+	Value time.Duration
+}
+
+func (e *NegativeDurationError) Error() string {
+	return fmt.Sprintf("%s: must not be negative, got %s", e.Field, e.Value)
+}
+
 // Validate rejects negative durations. A negative interval is not a valid
 // periodic timer period and would otherwise reach time.NewTicker undetected,
 // which panics at agent startup with "non-positive interval for NewTicker".
@@ -747,7 +814,7 @@ func (t AgentTimeConfig) Validate() error {
 	}
 	for _, f := range fields {
 		if f.value < 0 {
-			return fmt.Errorf("%s: must not be negative, got %s", f.name, f.value)
+			return &NegativeDurationError{Field: f.name, Value: f.value}
 		}
 	}
 	return nil
@@ -891,6 +958,12 @@ type WorkloadConfig struct {
 
 	// TransportTLS configures trust material used by workload transport clients.
 	TransportTLS *TransportTLSConfig `yaml:",omitempty"`
+
+	// LLMInferenceStopPause is how long the inference container of an LLM
+	// container function keeps running after its pod is deleted, so it serves
+	// the requests Pylon is still draining. Pylon's drain timeout and the
+	// pod's grace period are derived from it. Zero uses the translator default.
+	LLMInferenceStopPause time.Duration `yaml:",omitempty"`
 }
 
 // TrustMode controls how the NVCA agent's LLM worker pins the QUIC TLS
@@ -1033,8 +1106,22 @@ func (t WorkloadConfig) Validate() error {
 	if err := t.WorkerInitDownload.Validate(); err != nil {
 		return err
 	}
+	if t.LLMInferenceStopPause != 0 &&
+		(t.LLMInferenceStopPause < MinLLMInferenceStopPause || t.LLMInferenceStopPause > MaxLLMInferenceStopPause) {
+		return fmt.Errorf("workload.llmInferenceStopPause must be between %s and %s, got %s",
+			MinLLMInferenceStopPause, MaxLLMInferenceStopPause, t.LLMInferenceStopPause)
+	}
 	return nil
 }
+
+const (
+	// MinLLMInferenceStopPause leaves Pylon at least 5s of drain after its
+	// own 5s shutdown allowance.
+	MinLLMInferenceStopPause = 10 * time.Second
+	// MaxLLMInferenceStopPause bounds how long a removed LLM pod can hold
+	// its GPU.
+	MaxLLMInferenceStopPause = time.Hour
+)
 
 func (t WorkloadConfig) Complete() WorkloadConfig {
 	t.WorkloadTimeConfig = t.WorkloadTimeConfig.Complete()
@@ -1057,6 +1144,8 @@ const (
 	defaultNamespaceStuckTimeout                     = 5 * time.Minute
 	defaultFailingObjectsBackoffTimeout              = 90 * time.Second
 	defaultFailingObjectsBackoffRequeueInterval      = 30 * time.Second
+	defaultWorkerContainerRestartCountToFailInstance = int32(3)
+	defaultWorkerContainerRestartScoreDecayPeriod    = time.Hour
 )
 
 type WorkloadTimeConfig struct {
@@ -1090,6 +1179,13 @@ type WorkloadTimeConfig struct {
 	FailingObjectsBackoffTimeout time.Duration `yaml:",omitempty"`
 	// FailingObjectsBackoffRequeueInterval is the interval to requeue reconciliation when objects are failing within the backoff period.
 	FailingObjectsBackoffRequeueInterval time.Duration `yaml:",omitempty"`
+	// WorkerContainerRestartCountToFailInstance is the NVCA worker container restart count at which a Pod is
+	// considered to be in a restart loop and its instance is marked failed. Other containers always use 3.
+	WorkerContainerRestartCountToFailInstance int32 `yaml:",omitempty"`
+	// WorkerContainerRestartScoreDecayPeriod is how long it takes the NVCA worker container restart score to drop
+	// by 1. Each worker restart adds 1, and the instance is marked failed when the score reaches
+	// WorkerContainerRestartCountToFailInstance.
+	WorkerContainerRestartScoreDecayPeriod time.Duration `yaml:",omitempty"`
 }
 
 // Complete sets defaults on WorkloadTimeConfig. It panics if some field is not set or defaulted.
@@ -1138,6 +1234,12 @@ func (t WorkloadTimeConfig) Complete() WorkloadTimeConfig {
 	}
 	if t.FailingObjectsBackoffRequeueInterval == 0 {
 		t.FailingObjectsBackoffRequeueInterval = defaultFailingObjectsBackoffRequeueInterval
+	}
+	if t.WorkerContainerRestartCountToFailInstance <= 0 {
+		t.WorkerContainerRestartCountToFailInstance = defaultWorkerContainerRestartCountToFailInstance
+	}
+	if t.WorkerContainerRestartScoreDecayPeriod <= 0 {
+		t.WorkerContainerRestartScoreDecayPeriod = defaultWorkerContainerRestartScoreDecayPeriod
 	}
 
 	panicOnUnsetFields(t)

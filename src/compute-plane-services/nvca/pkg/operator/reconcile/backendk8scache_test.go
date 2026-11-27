@@ -31,8 +31,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/core"
-	nvcaconfig "github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/types/nvca/config"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/core"
+	nvcaconfig "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/types/nvca/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/undefinedlabs/go-mpatch"
@@ -58,18 +58,19 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/record"
 
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/clustervalidator"
-	nvcav2beta1 "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
-	nvidiaiov1 "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvcf/v1"
-	fakenvcaopclient "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/client/clientset/versioned/fake"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/client/clientset/versioned/scheme"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/operator/cleanup"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/operator/internal/kubeclients"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/operator/reconcile/clustermgmt"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/operator/types"
-	nvcaoptypes "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/operator/types"
-	nvcastorage "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/storage"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/clustervalidator"
+	nvcav2beta1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
+	nvidiaiov1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvcf/v1"
+	fakenvcaopclient "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/client/clientset/versioned/fake"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/client/clientset/versioned/scheme"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/cleanup"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/internal/kubeclients"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/reconcile/clustermgmt"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/types"
+	nvcaoptypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/types"
+	nvcastorage "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/storage"
+	nvcatypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
 )
 
 var (
@@ -1055,7 +1056,7 @@ func TestBackendK8sSyncAllFeatures(t *testing.T) {
 			},
 		}).
 		WithK8sClusterNetworkCIDRs([]string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/12"}).
-		WithNVCFWorkerConfig(true, types.DefaultCacheCSIMountOptions, 90*time.Minute)
+		WithNVCFWorkerConfig(true, types.DefaultCacheCSIMountOptions, 90*time.Minute, 0, 0)
 
 	bc, _, err := b.Start(ctx)
 	require.NoError(t, err)
@@ -1297,7 +1298,7 @@ func TestBackendK8sSyncAllFeaturesCSIOptionOverride(t *testing.T) {
 		WithClients(clients).
 		WithGXCache(clustermgmt.DefaultGXCacheNamespace, true).
 		WithK8sClusterNetworkCIDRs([]string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/12"}).
-		WithNVCFWorkerConfig(true, "remount,rw", 90*time.Minute)
+		WithNVCFWorkerConfig(true, "remount,rw", 90*time.Minute, 0, 0)
 
 	bc, _, err := b.Start(ctx)
 	require.NoError(t, err)
@@ -2174,13 +2175,17 @@ func TestSyncNVCFBackendHealthKeepsInvalidAgentConfigUnhealthy(t *testing.T) {
 			name:        "reserved requests namespace",
 			mergeConfig: "agent:\n  requestsNamespace: kube-system\n",
 		},
+		{
+			name:        "keys that differ only by case",
+			mergeConfig: caseCollidingMergeConfig,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := newTestContext()
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				require.NoError(t, json.NewEncoder(w).Encode(nvcfBackendHealthResponse{
-					Status: nvidiaiov1.AgentStatusHealthy,
+					Status: nvidiaiov1.AgentStatus(nvcatypes.HealthStatusHealthy),
 				}))
 			}))
 			t.Cleanup(server.Close)
@@ -2230,7 +2235,133 @@ func TestSyncNVCFBackendHealthKeepsInvalidAgentConfigUnhealthy(t *testing.T) {
 			require.NoError(t, bc.SyncNVCFBackendHealth(ctx, got))
 			got, err = bc.clients.NVCAOP.NvcfV1().NVCFBackends(NVCAOperatorNamespace).Get(ctx, nb.Name, metav1.GetOptions{})
 			require.NoError(t, err)
-			assert.Equal(t, nvidiaiov1.AgentStatusHealthy, got.Status.AgentStatus)
+			assert.Equal(t, nvidiaiov1.AgentStatus(nvcatypes.HealthStatusHealthy), got.Status.AgentStatus)
+		})
+	}
+}
+
+// TestSyncNVCFBackendHealthIgnoresRejectedHeartbeatInterval is a regression
+// test for rejected negative worker.timeouts values. A rejected value is never
+// applied, so the running agent is unaffected by it: unlike the invalidAgentConfigError
+// cases in TestSyncNVCFBackendHealthKeepsInvalidAgentConfigUnhealthy above,
+// AgentStatus must follow the agent's own /healthz response, not flip to
+// Unhealthy because of the rejected merge config.
+func TestSyncNVCFBackendHealthIgnoresRejectedHeartbeatInterval(t *testing.T) {
+	ctx := newTestContext()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		require.NoError(t, json.NewEncoder(w).Encode(nvcfBackendHealthResponse{
+			Status: nvidiaiov1.AgentStatusHealthy,
+		}))
+	}))
+	t.Cleanup(server.Close)
+	previousHealthzURL := makeNVCAHealthzURL
+	makeNVCAHealthzURL = func(*nvidiaiov1.NVCFBackend) (string, error) {
+		return server.URL, nil
+	}
+	t.Cleanup(func() { makeNVCAHealthzURL = previousHealthzURL })
+
+	nb := ngcManagedBackendWithAgentConfig(nvidiaiov1.AgentConfig{})
+	nb.Name = "backend"
+	nb.Namespace = NVCAOperatorNamespace
+	nb.Status.AgentStatus = nvidiaiov1.AgentStatusHealthy
+	dep := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
+		Name: nvcaoptypes.NVCAModuleName, Namespace: getSystemNamespace(nb),
+	}}
+	dep.Status.ReadyReplicas = 1
+	mergeCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: agentConfigMergeConfigMapName, Namespace: NVCAOperatorNamespace},
+		Data:       map[string]string{agentConfigFile: "agent:\n  heartbeatInterval: -1s\n"},
+	}
+	recorder := record.NewFakeRecorder(0)
+	recorder.Events = nil
+	bc := &BackendK8sCache{
+		clients: &kubeclients.KubeClients{
+			NVCAOP: fakenvcaopclient.NewSimpleClientset(nb),
+			K8s:    fakek8sclient.NewSimpleClientset(dep, mergeCM),
+		},
+		httpClient:        server.Client(),
+		operatorNamespace: NVCAOperatorNamespace,
+		eventRecorder:     recorder,
+	}
+
+	require.NoError(t, bc.SyncNVCFBackendHealth(ctx, nb))
+	got, err := bc.clients.NVCAOP.NvcfV1().NVCFBackends(NVCAOperatorNamespace).Get(ctx, nb.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, nvidiaiov1.AgentStatusHealthy, got.Status.AgentStatus)
+}
+
+// TestSyncNVCFBackendHealthReportsStalledAgentRollout checks that an agent rollout
+// past its progress deadline makes the NVCFBackend Unhealthy even though the
+// previous replica still serves and reports healthy.
+func TestSyncNVCFBackendHealthReportsStalledAgentRollout(t *testing.T) {
+	// What the agent's /healthz reports, which differs from AgentStatusHealthy in case.
+	agentHealthy := nvidiaiov1.AgentStatus(nvcatypes.HealthStatusHealthy)
+	tests := []struct {
+		name      string
+		condition appsv1.DeploymentCondition
+		want      nvidiaiov1.AgentStatus
+	}{
+		{
+			name: "rollout in progress",
+			condition: appsv1.DeploymentCondition{
+				Type: appsv1.DeploymentProgressing, Status: corev1.ConditionTrue, Reason: "ReplicaSetUpdated",
+			},
+			want: agentHealthy,
+		},
+		{
+			name: "rollout complete",
+			condition: appsv1.DeploymentCondition{
+				Type: appsv1.DeploymentProgressing, Status: corev1.ConditionTrue, Reason: "NewReplicaSetAvailable",
+			},
+			want: agentHealthy,
+		},
+		{
+			name: "progress deadline exceeded",
+			condition: appsv1.DeploymentCondition{
+				Type: appsv1.DeploymentProgressing, Status: corev1.ConditionFalse, Reason: "ProgressDeadlineExceeded",
+			},
+			want: nvidiaiov1.AgentStatusUnhealthy,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := newTestContext()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				require.NoError(t, json.NewEncoder(w).Encode(nvcfBackendHealthResponse{
+					Status: nvidiaiov1.AgentStatus(nvcatypes.HealthStatusHealthy),
+				}))
+			}))
+			t.Cleanup(server.Close)
+			previousHealthzURL := makeNVCAHealthzURL
+			makeNVCAHealthzURL = func(*nvidiaiov1.NVCFBackend) (string, error) {
+				return server.URL, nil
+			}
+			t.Cleanup(func() { makeNVCAHealthzURL = previousHealthzURL })
+
+			nb := ngcManagedBackendWithAgentConfig(nvidiaiov1.AgentConfig{})
+			nb.Name = "backend"
+			nb.Namespace = NVCAOperatorNamespace
+			dep := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
+				Name: nvcaoptypes.NVCAModuleName, Namespace: getSystemNamespace(nb),
+			}}
+			dep.Status.ReadyReplicas = 1
+			dep.Status.Conditions = []appsv1.DeploymentCondition{tt.condition}
+			recorder := record.NewFakeRecorder(0)
+			recorder.Events = nil
+			bc := &BackendK8sCache{
+				clients: &kubeclients.KubeClients{
+					NVCAOP: fakenvcaopclient.NewSimpleClientset(nb),
+					K8s:    fakek8sclient.NewSimpleClientset(dep),
+				},
+				httpClient:        server.Client(),
+				operatorNamespace: NVCAOperatorNamespace,
+				eventRecorder:     recorder,
+			}
+
+			require.NoError(t, bc.SyncNVCFBackendHealth(ctx, nb))
+			got, err := bc.clients.NVCAOP.NvcfV1().NVCFBackends(NVCAOperatorNamespace).Get(ctx, nb.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got.Status.AgentStatus)
 		})
 	}
 }
@@ -3319,6 +3450,41 @@ func TestSyncNVCFBackend_AgentWithoutValidatorSettingStaysWhileDisabled(t *testi
 	assert.Equal(t, before+1, agentUpdates(), "enabling it rolls the agent once")
 }
 
+// A webhook caBundle that no longer matches the stored serving cert must be
+// repaired by the next sync even when nothing else changed, without rolling the
+// agent.
+func TestSyncNVCFBackend_RepairsWebhookCAMismatchWithoutRollout(t *testing.T) {
+	recorder := record.NewFakeRecorder(200)
+	c := &BackendK8sCache{
+		clients:              mockKubeClients(),
+		operatorNamespace:    NVCAOperatorNamespace,
+		eventRecorder:        recorder,
+		ngcServiceKeyFetcher: &mockTokenFetcher{token: "randomkey"},
+		now:                  time.Now,
+	}
+	ctx := newTestContext()
+	nb := getTestNVCFBackendAllFeatures()
+	nb.Spec.Overrides = nil
+	require.NoError(t, c.CreateOrUpdateNVCFBackend(ctx, nb))
+	require.NoError(t, c.syncNVCFBackend(ctx, nb, false))
+
+	stale, err := generateWebhookCerts(nb, time.Now().UTC())
+	require.NoError(t, err)
+	require.NoError(t, c.updateWebhookCABundles(ctx, stale.CACertBytes))
+	require.Error(t, webhookCAConsistency(ctx, c, nb, time.Now().UTC()))
+	k8s := c.clients.K8s.(*fakek8sclient.Clientset)
+	k8s.ClearActions()
+
+	require.NoError(t, c.syncNVCFBackend(ctx, nb, false))
+	require.NoError(t, webhookCAConsistency(ctx, c, nb, time.Now().UTC()))
+	for _, a := range k8s.Actions() {
+		if a.GetResource().Resource == "deployments" {
+			assert.Equal(t, "get", a.GetVerb(), "the repair must not roll the agent")
+		}
+	}
+	assert.True(t, hasEventContaining(recorder, "webhook CA that did not match"))
+}
+
 func TestCreateOrUpdateNVCFBackend_PropagatesNVCAOTELConfig(t *testing.T) {
 	eventRecorder := record.NewFakeRecorder(0)
 	eventRecorder.Events = nil
@@ -3955,4 +4121,32 @@ func TestCleanupResources_RemovesNVCFBackendFinalizer(t *testing.T) {
 	assert.NotContains(t, after.Finalizers, cleanup.NVCAOperatorFinalizer,
 		"cleanupResources must strip the operator finalizer so K8s can GC the CR; "+
 			"otherwise the reconciler loops forever on the same deletionTimestamp")
+}
+
+func TestBackendK8sCacheBuilder_Start_UsesSystemNamespace(t *testing.T) {
+	ctx, cancel := context.WithCancel(newTestContext())
+	t.Cleanup(cancel)
+
+	const systemNamespace = "some-other-ns"
+	bc, _, err := NewBackendK8sCacheBuilder().
+		WithSystemNamespace(systemNamespace).
+		WithNGCServiceKeyFetcher(&mockTokenFetcher{token: "randomkey"}).
+		WithClients(mockKubeClients()).
+		Start(ctx)
+	require.NoError(t, err)
+
+	assert.Equal(t, systemNamespace, bc.operatorNamespace)
+}
+
+func TestBackendK8sCacheBuilder_Start_DefaultsOperatorNamespace(t *testing.T) {
+	ctx, cancel := context.WithCancel(newTestContext())
+	t.Cleanup(cancel)
+
+	bc, _, err := NewBackendK8sCacheBuilder().
+		WithNGCServiceKeyFetcher(&mockTokenFetcher{token: "randomkey"}).
+		WithClients(mockKubeClients()).
+		Start(ctx)
+	require.NoError(t, err)
+
+	assert.Equal(t, NVCAOperatorNamespace, bc.operatorNamespace)
 }
